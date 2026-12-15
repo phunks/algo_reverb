@@ -856,7 +856,7 @@ impl Plugin for AlgoReverb {
                 nice_plug_core::editor::dpi::LogicalSize::new(520.0, 800.0),
                 1.0,
             ),
-            RepaintNotifier::new(),
+            self.seed_import.repaint.clone(),
             EguiNiceSettings::default(),
             ReverbEditor {
                 params: self.params.clone(),

@@ -9,11 +9,13 @@ use std::sync::atomic::AtomicBool;
 struct Handoff {
     next: Option<Space>,
     retired: Option<Space>,
+    enable_on_editor: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Shared {
     pub rate: AtomicU32,
+    pub repaint: RepaintNotifier,
     busy: AtomicBool,
     generation: AtomicU32,
     pending: Mutex<Handoff>,
@@ -25,6 +27,21 @@ impl Shared {
         let mut pending = self.pending.lock().unwrap();
         self.generation.fetch_add(1, Ordering::AcqRel);
         *pending = Handoff::default();
+    }
+
+    fn take_editor_update(&self) -> (Option<Space>, bool) {
+        let mut pending = self.pending.lock().unwrap();
+        (
+            pending.retired.take(),
+            std::mem::take(&mut pending.enable_on_editor),
+        )
+    }
+
+    fn finish_import(&self, status: String) {
+        *self.status.lock().unwrap() = status;
+        self.busy.store(false, Ordering::Release);
+        // Wake the host's editor even when there are no new mouse events.
+        self.repaint.request_repaint();
     }
 }
 
@@ -123,42 +140,62 @@ fn start_import(path: std::path::PathBuf, params: &Arc<ReverbParams>, shared: &A
     if shared.rate.load(Ordering::Acquire) == 0 || shared.busy.swap(true, Ordering::AcqRel) {
         return;
     }
+    // The browser cursor tracks the attempted WAV, not the seed currently in use.
+    // Leaving it on a failed file lets the next arrow press move past that file.
+    *params.seed_wav_location.lock().unwrap() = (
+        path.parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .to_path_buf(),
+        path.clone(),
+    );
     let shared = shared.clone();
     let params = params.clone();
     let generation = shared.generation.load(Ordering::Acquire);
     *shared.status.lock().unwrap() = "Analyzing WAV…".into();
+    shared.repaint.request_repaint();
     let worker = shared.clone();
-    let launched = std::thread::Builder::new().name("reverb-seed-import".into()).spawn(move || {
-        let shared = worker;
-        drop(shared.pending.lock().unwrap().retired.take());
-        let result = (|| -> Result<String, String> {
-            let started = std::time::Instant::now();
-            let ir = Impulse::load(&path)?;
-            let report = analyze(&ir)?;
-            let rate = shared.rate.load(Ordering::Acquire);
-            let mut network = Space::new([report.seed.build(rate)?, report.seed.build(rate)?]);
-            network.update(&params);
-            network.reset();
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let mut pending = shared.pending.lock().unwrap();
-            if rate != shared.rate.load(Ordering::Acquire)
-                || generation != shared.generation.load(Ordering::Acquire) {
-                return Err("Plugin reactivated; import again".into());
-            }
-            drop(pending.retired.take());
-            *params.seed_state.lock().unwrap() = (name.clone(), report.seed.encode());
-            *params.seed_wav_location.lock().unwrap() = (
-                path.parent().unwrap_or_else(|| std::path::Path::new("")).to_path_buf(), path.clone());
-            pending.next = Some(network);
-            Ok(format!("{name}: {:.2}s total ({:.2}s analysis), {}/7 decay bands, corr {:.2}. Enable Use IR seed.",
-                started.elapsed().as_secs_f64(), report.seconds, report.reliable_bands, report.target_correlation))
-        })();
-        *shared.status.lock().unwrap() = result.unwrap_or_else(|e| format!("Import failed (previous seed retained): {e}"));
-        shared.busy.store(false, Ordering::Release);
-    });
+    let launched = std::thread::Builder::new()
+        .name("reverb-seed-import".into())
+        .spawn(move || {
+            let shared = worker;
+            drop(shared.pending.lock().unwrap().retired.take());
+            let result = (|| -> Result<String, String> {
+                let started = std::time::Instant::now();
+                let ir = Impulse::load(&path)?;
+                let report = analyze(&ir)?;
+                let rate = shared.rate.load(Ordering::Acquire);
+                let mut network = Space::new([report.seed.build(rate)?, report.seed.build(rate)?]);
+                network.update(&params);
+                network.reset();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let mut pending = shared.pending.lock().unwrap();
+                if rate != shared.rate.load(Ordering::Acquire)
+                    || generation != shared.generation.load(Ordering::Acquire)
+                {
+                    return Err("Plugin reactivated; import again".into());
+                }
+                drop(pending.retired.take());
+                *params.seed_state.lock().unwrap() = (name.clone(), report.seed.encode());
+                pending.next = Some(network);
+                pending.enable_on_editor = true;
+                Ok(format!(
+                    "{name}: {:.2}s total ({:.2}s analysis), {}/7 decay bands, corr {:.2}.",
+                    started.elapsed().as_secs_f64(),
+                    report.seconds,
+                    report.reliable_bands,
+                    report.target_correlation
+                ))
+            })();
+            shared.finish_import(
+                result.unwrap_or_else(|e| format!("Import failed (previous seed retained): {e}")),
+            );
+        });
     if let Err(error) = launched {
-        *shared.status.lock().unwrap() = format!("Cannot start import: {error}");
-        shared.busy.store(false, Ordering::Release);
+        shared.finish_import(format!("Cannot start import: {error}"));
     }
 }
 
@@ -169,6 +206,16 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    fn apply_import_result(params: &ReverbParams, shared: &Shared, setter: &ParamSetter<'_>) {
+        let (retired, enable_seed) = shared.take_editor_update();
+        drop(retired);
+        if enable_seed && !params.seed_enabled.unmodulated_plain_value() {
+            setter.begin_set_parameter(&params.seed_enabled);
+            setter.set_parameter(&params.seed_enabled, true);
+            setter.end_set_parameter(&params.seed_enabled);
+        }
+    }
+
     pub(super) fn draw(
         &mut self,
         ui: &mut egui::Ui,
@@ -178,8 +225,7 @@ impl Browser {
     ) {
         // Reclaim callback-retired storage on the UI thread, even after a fast
         // sequence of imports.
-        let retired = shared.pending.lock().unwrap().retired.take();
-        drop(retired);
+        Self::apply_import_result(params, shared, setter);
         let (directory, selected_path) = params.seed_wav_location.lock().unwrap().clone();
         self.folder.update(&directory, false);
         let ready =
@@ -265,6 +311,7 @@ impl Browser {
         }
         if let Some(path) = selected {
             start_import(path, params, shared);
+            ui.ctx().request_repaint();
         }
         ui.add(ParamButton::for_param(&params.seed_enabled, setter));
         if let Some(error) = &self.folder.error {
@@ -295,6 +342,61 @@ impl Browser {
 mod tests {
     use super::*;
     use nice_plug::params::InternalParamMut;
+    use nice_plug_core::{
+        context::{PluginApi, gui::GuiContextInner},
+        params::internals::ParamPtr,
+        plugin::PluginState,
+    };
+
+    #[test]
+    fn import_completion_enables_seed_once_through_the_host() {
+        #[derive(Default)]
+        struct Host {
+            params: ReverbParams,
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl GuiContextInner for Host {
+            fn plugin_api(&self) -> PluginApi {
+                PluginApi::Clap
+            }
+            unsafe fn raw_begin_set_parameter(&self, _: ParamPtr) {
+                self.events.lock().unwrap().push("begin");
+            }
+            unsafe fn raw_set_parameter_normalized(&self, _: ParamPtr, value: f32) {
+                self.events.lock().unwrap().push("set");
+                assert_eq!(value, 1.0);
+                unsafe { self.params.seed_enabled._internal_set_plain_value(true) };
+            }
+            unsafe fn raw_end_set_parameter(&self, _: ParamPtr) {
+                self.events.lock().unwrap().push("end");
+            }
+            fn get_state(&self) -> PluginState {
+                panic!("unexpected state request");
+            }
+            fn set_state(&self, _: PluginState) {
+                panic!("unexpected state change");
+            }
+            fn request_restart(&self) {}
+        }
+
+        let host = Host::default();
+        let shared = Shared::default();
+        let setter = ParamSetter::new(&host);
+        Browser::apply_import_result(&host.params, &shared, &setter);
+        assert!(host.events.lock().unwrap().is_empty());
+
+        shared.pending.lock().unwrap().enable_on_editor = true;
+        Browser::apply_import_result(&host.params, &shared, &setter);
+        assert!(host.params.seed_enabled.value());
+        assert_eq!(*host.events.lock().unwrap(), ["begin", "set", "end"]);
+
+        shared.pending.lock().unwrap().enable_on_editor = true;
+        Browser::apply_import_result(&host.params, &shared, &setter);
+        unsafe { host.params.seed_enabled._internal_set_plain_value(false) };
+        Browser::apply_import_result(&host.params, &shared, &setter);
+        assert!(!host.params.seed_enabled.value());
+        assert_eq!(*host.events.lock().unwrap(), ["begin", "set", "end"]);
+    }
 
     fn state() -> String {
         let mut text = String::from("rust-stereo-seed-v2");
@@ -390,6 +492,7 @@ mod tests {
         assert!(!a.replacing);
         assert!(shared.pending.lock().unwrap().retired.is_some());
         assert!(shared.pending.lock().unwrap().next.is_none());
+        assert!(!shared.take_editor_update().1);
         a.advance(true);
         assert_eq!(a.process(0.), [0.; 2]);
         a.reset();
@@ -436,18 +539,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_import_preserves_seed_and_browser_selection() {
+    fn failed_import_preserves_seed_but_advances_browser_selection() {
         let params = Arc::new(ReverbParams::default());
         *params.seed_state.lock().unwrap() = ("previous.wav".into(), state());
-        let location = ("/previous".into(), "/previous/previous.wav".into());
-        *params.seed_wav_location.lock().unwrap() = location;
-        let previous = params.serialize_fields();
+        let previous_seed = params.seed_state.lock().unwrap().clone();
+        let directory = std::env::temp_dir().join(format!("missing-seed-{}", std::process::id()));
+        let previous = directory.join("a.wav");
+        let missing = directory.join("b.wav");
+        let next = directory.join("c.wav");
+        *params.seed_wav_location.lock().unwrap() = (directory.clone(), previous.clone());
+        let mut folder = file_browser::WavFolder::default();
+        folder.files = vec![previous.clone(), missing.clone(), next.clone()];
+        assert_eq!(folder.adjacent(&previous, true), Some(&missing));
         let shared = Arc::new(Shared::default());
         shared.rate.store(8000, Ordering::Release);
-        let missing = std::env::temp_dir()
-            .join(format!("missing-seed-{}", std::process::id()))
-            .join("missing.wav");
-        start_import(missing, &params, &shared);
+        start_import(missing.clone(), &params, &shared);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while shared.busy.load(Ordering::Acquire) {
             assert!(
@@ -456,7 +562,11 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(params.serialize_fields(), previous);
+        assert_eq!(*params.seed_state.lock().unwrap(), previous_seed);
+        let location = params.seed_wav_location.lock().unwrap();
+        assert_eq!(*location, (directory, missing));
+        assert_eq!(folder.adjacent(&location.1, true), Some(&next));
+        assert_eq!(folder.adjacent(&location.1, false), Some(&previous));
         assert!(shared.pending.lock().unwrap().next.is_none());
         assert!(
             shared

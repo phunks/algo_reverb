@@ -37,8 +37,14 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgl1-mesa-dev \
+          apt_options=(
+            -o Acquire::Retries=5
+            -o Acquire::http::Timeout=30
+            -o Acquire::https::Timeout=30
+          )
+          sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            build-essential pkg-config libgl1-mesa-dev \
             libx11-dev libx11-xcb-dev libxcb1-dev libxcb-util-dev \
             libxcb-cursor-dev libxcb-dri2-0-dev libxcb-icccm4-dev \
             libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render0-dev \
@@ -119,7 +125,7 @@ jobs:
           cp RELEASE_README.md "$package_directory/README.md"
           cp LICENSE THIRD_PARTY_NOTICES.md "$package_directory/"
           mkdir -p "$package_directory/docs"
-          cp docs/README.md docs/installation.md docs/plugins.md "$package_directory/docs/"
+          cp docs/README.md docs/installation.md docs/plugins.md docs/signal-flow.md "$package_directory/docs/"
           if [ "$RUNNER_OS" = "macOS" ]; then
             ditto -c -k --sequesterRsrc --keepParent "$package_directory" "dist/$RELEASE_NAME.zip"
           else
@@ -139,7 +145,7 @@ jobs:
           Copy-Item RELEASE_README.md "$packageDirectory/README.md"
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md "$packageDirectory/"
           New-Item -ItemType Directory -Force -Path "$packageDirectory/docs" | Out-Null
-          Copy-Item docs/README.md, docs/installation.md, docs/plugins.md "$packageDirectory/docs/"
+          Copy-Item docs/README.md, docs/installation.md, docs/plugins.md, docs/signal-flow.md "$packageDirectory/docs/"
           Compress-Archive -Path $packageDirectory -DestinationPath "dist/$env:RELEASE_NAME.zip"
           Remove-Item -Recurse -Force $packageDirectory
 

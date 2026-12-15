@@ -7,6 +7,7 @@ mod damping;
 mod dual_knob;
 mod file_browser;
 mod limiter;
+mod wav_preferences;
 
 use algo_reverb::ir_analysis::Impulse;
 use convolution::{Convolver, LATENCY, resample};
@@ -80,6 +81,12 @@ struct Pending {
 }
 
 #[derive(Default)]
+struct IrDampingStatus {
+    preparing: bool,
+    message: Option<String>,
+}
+
+#[derive(Default)]
 struct VnPlugin {
     wet_filter: damping::WetFilter,
     params: Arc<VnParams>,
@@ -93,6 +100,8 @@ struct VnPlugin {
     wet_gain: f32,
     limiter: limiter::Limiter,
     limiter_meter: Arc<AtomicU32>,
+    ir_status: Arc<Mutex<IrDampingStatus>>,
+    ir_worker: Option<IrWorkerHandle>,
 }
 
 impl Plugin for VnPlugin {
@@ -129,10 +138,11 @@ impl Plugin for VnPlugin {
                 context: None,
                 status: String::new(),
                 limiter_meter: self.limiter_meter.clone(),
-                ir_job: None,
-                ir_observed: None,
+                ir_status: self.ir_status.clone(),
                 file_browser: None,
                 wav_folder: file_browser::WavFolder::default(),
+                wav_preferences_path: None,
+                default_wav_folder: Default::default(),
             },
         )
     }
@@ -151,6 +161,8 @@ impl Plugin for VnPlugin {
             return false;
         }
         let rate = config.sample_rate as u32;
+        self.stop_ir_worker();
+        *self.pending.lock().unwrap() = Pending::default();
         // Activation is outside processing; prepare everything synchronously for offline renders.
         let source = self.params.source.lock().unwrap();
         let frames = if source.2.is_empty() {
@@ -187,8 +199,19 @@ impl Plugin for VnPlugin {
         self.limiter.configure(rate);
         context.set_latency_samples(LATENCY);
         self.reset();
+        // Wall-clock debounce must not change the IR partway through an offline render.
+        if config.process_mode != ProcessMode::Offline {
+            self.ir_worker = Some(IrWorkerHandle::spawn(
+                IrDampingWorker::new(self.params.clone(), self.pending.clone(), self.rate.clone()),
+                self.ir_status.clone(),
+            ));
+        }
         true
     }
+    fn deactivate(&mut self) {
+        self.stop_ir_worker();
+    }
+
     fn reset(&mut self) {
         if let Some(engine) = &mut self.engine {
             engine.reset();
@@ -216,8 +239,8 @@ impl Plugin for VnPlugin {
         if buffer.channels() != 2 {
             return ProcessStatus::Error("Stereo I/O required");
         }
-        // Nonblocking handoff. The retired engine stays in Pending and is freed by
-        // the GUI on the next load (or during teardown), never on the audio thread.
+        // Nonblocking handoff. The retired engine stays in Pending until the
+        // next publication or teardown; it is never freed on the audio thread.
         if let Ok(mut pending) = self.pending.try_lock()
             && pending.ready
             && pending
@@ -267,6 +290,14 @@ impl Plugin for VnPlugin {
     }
 }
 
+impl VnPlugin {
+    fn stop_ir_worker(&mut self) {
+        self.rate.store(0, Ordering::Release);
+        self.ir_worker = None;
+        *self.ir_status.lock().unwrap() = IrDampingStatus::default();
+    }
+}
+
 impl ClapPlugin for VnPlugin {
     const CLAP_ID: &'static str = "com.algo.algo-vn";
     const CLAP_DESCRIPTION: Option<&'static str> =
@@ -292,10 +323,66 @@ struct VnEditor {
     context: Option<GuiContext>,
     status: String,
     limiter_meter: Arc<AtomicU32>,
-    ir_job: Option<std::thread::JoinHandle<Result<IrDampingResult, String>>>,
-    ir_observed: Option<([f32; 8], Option<std::time::Instant>)>,
+    ir_status: Arc<Mutex<IrDampingStatus>>,
     file_browser: Option<file_browser::FileBrowser>,
     wav_folder: file_browser::WavFolder,
+    wav_preferences_path: Option<std::path::PathBuf>,
+    default_wav_folder: std::path::PathBuf,
+}
+
+struct IrWorkerHandle {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IrWorkerHandle {
+    fn spawn(mut worker: IrDampingWorker, status: Arc<Mutex<IrDampingStatus>>) -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let interval = std::time::Duration::from_millis(50);
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(interval)
+            {
+                if worker.ir_job.as_ref().is_some_and(|job| job.is_finished())
+                    && let Err(e) = worker.finish_ir_damping()
+                {
+                    worker.status = format!("IR damping not applied: {e}");
+                }
+                worker.poll_ir_damping(std::time::Instant::now());
+                let mut status = status.lock().unwrap();
+                status.preparing = worker.ir_job.is_some();
+                if !worker.status.is_empty() {
+                    status.message = Some(std::mem::take(&mut worker.status));
+                }
+            }
+            // Complete outstanding computation before the plugin can be unloaded.
+            if let Some(job) = worker.ir_job.take() {
+                let _ = job.join();
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for IrWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct IrDampingWorker {
+    params: Arc<VnParams>,
+    pending: Arc<Mutex<Pending>>,
+    rate: Arc<AtomicU32>,
+    status: String,
+    ir_job: Option<std::thread::JoinHandle<Result<IrDampingResult, String>>>,
+    ir_observed: Option<([f32; 8], Option<std::time::Instant>)>,
 }
 
 struct IrDampingResult {
@@ -318,25 +405,27 @@ fn ir_settings_match(applied: Option<[f32; 8]>, selected: [f32; 8]) -> bool {
     }
 }
 
-impl VnEditor {
-    fn load_selected_wav(&mut self, path: &std::path::Path) {
-        self.status = match self.load(path) {
-            Ok(()) => {
-                *self.params.wav_location.lock().unwrap() = (
-                    path.parent().unwrap_or(path).to_path_buf(),
-                    path.to_path_buf(),
-                );
-                "IR loaded. Previous tail cleared.".into()
-            }
-            Err(e) => format!("Load failed (previous IR retained): {e}"),
-        };
+impl IrDampingWorker {
+    fn new(params: Arc<VnParams>, pending: Arc<Mutex<Pending>>, rate: Arc<AtomicU32>) -> Self {
+        Self {
+            params,
+            pending,
+            rate,
+            status: String::new(),
+            ir_job: None,
+            ir_observed: None,
+        }
     }
 
     fn apply_ir_damping(&mut self) -> Result<(), String> {
         if self.ir_job.is_some() {
             return Err("Wait for the current IR damping job".into());
         }
-        let source = self.params.source.lock().unwrap().clone();
+        let (source, reference) = {
+            let source = self.params.source.lock().unwrap();
+            let reference = self.params.calibration_reference.lock().unwrap();
+            (source.clone(), reference.clone())
+        };
         if source.2.is_empty() {
             return Err("Load a WAV first".into());
         }
@@ -345,7 +434,6 @@ impl VnEditor {
             return Err("Activate the plugin first".into());
         }
         let settings = self.params.damping.ir();
-        let reference = self.params.calibration_reference.lock().unwrap().clone();
         self.ir_job = Some(std::thread::spawn(move || {
             let converted = resample(&source.2, source.1, rate)?;
             let mut engine = Convolver::new(&damping::render(&converted, rate, settings), rate)?;
@@ -416,13 +504,50 @@ impl VnEditor {
         } else if changed.is_some_and(|at| now.duration_since(at) >= AUTO_REBUILD_DELAY)
             && self.ir_job.is_none()
         {
-            // Mark this attempt; do not retry failures every UI frame.
+            // Mark this attempt; do not retry failures every poll.
             self.ir_observed = Some((selected, None));
             if let Err(e) = self.apply_ir_damping() {
                 self.status = e;
             }
         }
     }
+}
+
+impl VnEditor {
+    fn restore_default_wav_folder(&mut self) {
+        self.default_wav_folder = self
+            .wav_preferences_path
+            .as_deref()
+            .and_then(wav_preferences::restore)
+            .unwrap_or_default();
+    }
+
+    fn wav_browser_location(&self) -> (std::path::PathBuf, std::path::PathBuf) {
+        let (directory, selected) = self.params.wav_location.lock().unwrap().clone();
+        if directory.as_os_str().is_empty() {
+            (self.default_wav_folder.clone(), selected)
+        } else {
+            (directory, selected)
+        }
+    }
+
+    fn load_selected_wav(&mut self, path: &std::path::Path) {
+        self.status = match self.load(path) {
+            Ok(()) => {
+                let directory = path.parent().unwrap_or(path);
+                *self.params.wav_location.lock().unwrap() = (directory.into(), path.into());
+                if let Some(settings) = &self.wav_preferences_path
+                    && let Err(error) = wav_preferences::remember(settings, directory)
+                {
+                    format!("IR loaded; could not remember WAV folder: {error}")
+                } else {
+                    "IR loaded. Previous tail cleared.".into()
+                }
+            }
+            Err(e) => format!("Load failed (previous IR retained): {e}"),
+        };
+    }
+
     fn load(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.load_calibrated(path, None)
     }
@@ -432,7 +557,7 @@ impl VnEditor {
         path: &std::path::Path,
         reference: Option<(u32, Vec<[f64; 2]>)>,
     ) -> Result<(), String> {
-        if self.ir_job.is_some() {
+        if self.ir_status.lock().unwrap().preparing {
             return Err("Wait for the current IR damping job".into());
         }
         let ir = Impulse::load(path)?;
@@ -470,7 +595,7 @@ impl VnEditor {
         };
         *stored_reference = reference;
         *self.params.ir_damping_applied.lock().unwrap() = Some(selected.pack());
-        self.ir_observed = None;
+        self.ir_status.lock().unwrap().message = None;
         Ok(())
     }
 }
@@ -555,12 +680,14 @@ fn tone_row(ui: &mut egui::Ui, p: &damping::DampingParams, ir: bool, setter: &Pa
 
 impl VnEditor {
     fn show(&mut self, ui: &mut egui::Ui) {
-        if self.ir_job.as_ref().is_some_and(|job| job.is_finished())
-            && let Err(e) = self.finish_ir_damping()
-        {
-            self.status = format!("IR damping not applied: {e}");
-        }
-        let (directory, selected_path) = self.params.wav_location.lock().unwrap().clone();
+        let preparing = {
+            let mut status = self.ir_status.lock().unwrap();
+            if let Some(message) = status.message.take() {
+                self.status = message;
+            }
+            status.preparing
+        };
+        let (directory, selected_path) = self.wav_browser_location();
         self.wav_folder.update(&directory, false);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Algo VN");
@@ -571,7 +698,7 @@ impl VnEditor {
                 // Long filenames must not expand the row or move Refresh offscreen.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if ui
-                    .add_enabled(self.ir_job.is_none(), egui::Button::new("Browse…"))
+                    .add_enabled(!preparing, egui::Button::new("Browse…"))
                     .clicked()
                 {
                     let initial =
@@ -596,52 +723,46 @@ impl VnEditor {
                     ] {
                         let path = self.wav_folder.adjacent(&selected_path, forward);
                         if ui
-                            .add_enabled(
-                                self.ir_job.is_none() && path.is_some(),
-                                egui::Button::new(label),
-                            )
+                            .add_enabled(!preparing && path.is_some(), egui::Button::new(label))
                             .on_hover_text(hint)
                             .clicked()
                         {
                             selected = path.cloned();
                         }
                     }
-                    ui.add_enabled_ui(
-                        self.ir_job.is_none() && !self.wav_folder.files.is_empty(),
-                        |ui| {
-                            egui::ComboBox::from_id_salt("wav-folder")
-                                .selected_text(
-                                    selected_path
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| {
-                                            if self.wav_folder.loading() {
-                                                "Reading folder…".into()
-                                            } else {
-                                                "Choose WAV".into()
-                                            }
-                                        }),
-                                )
-                                .width(ui.available_width())
-                                .truncate()
-                                .show_ui(ui, |ui| {
-                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                    for path in &self.wav_folder.files {
-                                        let name =
-                                            path.file_name().unwrap_or_default().to_string_lossy();
-                                        if ui
-                                            .selectable_label(*path == selected_path, name)
-                                            .on_hover_text(path.to_string_lossy())
-                                            .clicked()
-                                        {
-                                            selected = Some(path.clone());
+                    ui.add_enabled_ui(!preparing && !self.wav_folder.files.is_empty(), |ui| {
+                        egui::ComboBox::from_id_salt("wav-folder")
+                            .selected_text(
+                                selected_path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| {
+                                        if self.wav_folder.loading() {
+                                            "Reading folder…".into()
+                                        } else {
+                                            "Choose WAV".into()
                                         }
+                                    }),
+                            )
+                            .width(ui.available_width())
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                for path in &self.wav_folder.files {
+                                    let name =
+                                        path.file_name().unwrap_or_default().to_string_lossy();
+                                    if ui
+                                        .selectable_label(*path == selected_path, name)
+                                        .on_hover_text(path.to_string_lossy())
+                                        .clicked()
+                                    {
+                                        selected = Some(path.clone());
                                     }
-                                })
-                                .response
-                                .on_hover_text(directory.to_string_lossy());
-                        },
-                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(directory.to_string_lossy());
+                    });
                 });
                 if let Some(path) = selected {
                     self.load_selected_wav(&path);
@@ -678,7 +799,7 @@ impl VnEditor {
                 tone_row(ui, p, true, &setter);
                 ui.small("IR age decay · 0–120 dB/s · Auto-apply after 300 ms");
                 // Keep one line reserved so background preparation never shifts the controls.
-                ui.small(if self.ir_job.is_some() {
+                ui.small(if preparing {
                     "Preparing IR damping…"
                 } else {
                     " "
@@ -740,15 +861,8 @@ impl VnEditor {
         if let Some(path) = selected {
             self.load_selected_wav(&path);
         }
-        if !self
-            .file_browser
-            .as_ref()
-            .is_some_and(|browser| browser.open)
-        {
-            self.poll_ir_damping(std::time::Instant::now());
-        }
         if !self.params.source.lock().unwrap().2.is_empty()
-            || self.ir_job.is_some()
+            || preparing
             || self.wav_folder.loading()
         {
             ui.ctx()
@@ -765,6 +879,8 @@ impl NiceEguiApp for VnEditor {
         _frame: &mut Frame,
     ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
         configure_editor(&ctx);
+        self.wav_preferences_path = wav_preferences::settings_path();
+        self.restore_default_wav_folder();
         self.context = Some(context);
         Ok(())
     }
@@ -868,21 +984,19 @@ mod tests {
         configure_editor(&ctx);
         let size = egui::vec2(520.0, 735.0);
         let mut idle_positions = Vec::new();
-        let (release, wait) = std::sync::mpsc::channel();
-        let mut wait = Some(wait);
         for frame in 0..9 {
             if frame == 3 {
-                let wait = wait.take().unwrap();
-                editor.ir_job = Some(std::thread::spawn(move || {
-                    wait.recv().unwrap();
-                    Err("layout test worker".into())
-                }));
-                editor.status = "Preparing IR damping in background…".into();
+                *editor.ir_status.lock().unwrap() = IrDampingStatus {
+                    preparing: true,
+                    message: Some("Preparing IR damping in background…".into()),
+                };
             } else if frame == 6 {
-                release.send(()).unwrap();
-                assert!(editor.ir_job.take().unwrap().join().unwrap().is_err());
-                editor.status =
-                    "IR damping applied automatically; convolution history cleared.".into();
+                *editor.ir_status.lock().unwrap() = IrDampingStatus {
+                    preparing: false,
+                    message: Some(
+                        "IR damping applied automatically; convolution history cleared.".into(),
+                    ),
+                };
             }
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -998,6 +1112,19 @@ mod tests {
     }
 
     struct TestProcessContext;
+    impl ActivateContext<VnPlugin> for TestProcessContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+        fn execute(&self, _: ()) {
+            panic!("unexpected task");
+        }
+        fn set_latency_samples(&self, samples: u32) {
+            assert_eq!(samples, LATENCY);
+        }
+        fn set_current_voice_capacity(&self, _: u32) {}
+    }
+
     impl ProcessContext<VnPlugin> for TestProcessContext {
         fn plugin_api(&self) -> PluginApi {
             PluginApi::Clap
@@ -1041,6 +1168,7 @@ mod tests {
         assert!(!paths.is_empty(), "No local WAV fixtures found");
         for path in paths {
             let mut editor = ir_editor(48000);
+            let mut worker = ir_worker(&editor);
             editor.load(&path).unwrap();
             let mut original = editor.pending.lock().unwrap().engine.take().unwrap();
             let frames = original.frames;
@@ -1067,9 +1195,9 @@ mod tests {
                     ._internal_set_plain_value(120.0);
             }
             let now = std::time::Instant::now();
-            editor.poll_ir_damping(now);
-            editor.poll_ir_damping(now + AUTO_REBUILD_DELAY);
-            editor.finish_ir_damping().unwrap();
+            worker.poll_ir_damping(now);
+            worker.poll_ir_damping(now + AUTO_REBUILD_DELAY);
+            worker.finish_ir_damping().unwrap();
             let mut processed = editor.pending.lock().unwrap().engine.take().unwrap();
             assert_eq!(original.calibration_gain, processed.calibration_gain);
             let mut before = 0.0_f64;
@@ -1103,6 +1231,102 @@ mod tests {
     }
 
     #[test]
+    fn activated_plugin_applies_ir_automation_without_an_editor() {
+        use nice_plug::params::InternalParamMut;
+
+        let rate = 8000;
+        let n = rate as usize;
+        let mut plugin = VnPlugin::default();
+        *plugin.params.source.lock().unwrap() = (
+            "probe".into(),
+            rate,
+            (0..n).map(|i| [0.01 * (i as f64).sin(); 2]).collect(),
+        );
+        unsafe {
+            plugin.params.wet._internal_set_plain_value(1.0);
+            plugin.params.output._internal_set_plain_value(0.0);
+        }
+        assert!(plugin.activate(
+            &VnPlugin::AUDIO_IO_LAYOUTS[0],
+            &BufferConfig {
+                sample_rate: rate as f32,
+                min_buffer_size: None,
+                max_buffer_size: n as u32,
+                process_mode: ProcessMode::Realtime,
+            },
+            &mut TestProcessContext,
+        ));
+
+        let capture = |plugin: &mut VnPlugin| {
+            plugin.reset();
+            let mut left = vec![0.0; n];
+            let mut right = vec![0.0; n];
+            left[0] = 1.0;
+            right[0] = 1.0;
+            let mut buffer = Buffer::default();
+            unsafe { buffer.set_slices(n, |v| *v = vec![&mut left, &mut right]) };
+            assert!(matches!(
+                plugin.process(
+                    &mut buffer,
+                    &mut AuxiliaryBuffers {
+                        inputs: &mut [],
+                        outputs: &mut []
+                    },
+                    &mut TestProcessContext,
+                ),
+                ProcessStatus::Tail(_)
+            ));
+            left
+        };
+        let original = capture(&mut plugin);
+        let wait_for_engine = |plugin: &VnPlugin| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !plugin.pending.lock().unwrap().ready {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "IR worker did not publish"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // Update the same shared parameters the host writes, without creating an editor.
+        unsafe {
+            plugin
+                .params
+                .damping
+                .ir_high_hz
+                ._internal_set_plain_value(500.0);
+            plugin
+                .params
+                .damping
+                .ir_high
+                ._internal_set_plain_value(120.0);
+            plugin
+                .params
+                .damping
+                .ir_enable
+                ._internal_set_plain_value(true);
+        }
+        wait_for_engine(&plugin);
+        let damped = capture(&mut plugin);
+        let late_energy = |audio: &[f32]| audio[n / 2..].iter().map(|x| x * x).sum::<f32>();
+        assert!(late_energy(&damped) < late_energy(&original) * 0.1);
+
+        unsafe {
+            plugin
+                .params
+                .damping
+                .ir_enable
+                ._internal_set_plain_value(false)
+        };
+        wait_for_engine(&plugin);
+        assert_eq!(capture(&mut plugin), original);
+        plugin.deactivate();
+        assert!(plugin.ir_worker.is_none());
+    }
+
+    #[test]
     fn automatic_ir_damping_reaches_plugin_audio_output_in_every_band() {
         use nice_plug::params::InternalParamMut;
         // Exercise the real worker, Pending swap and Plugin::process, not just render().
@@ -1117,7 +1341,8 @@ mod tests {
                             [x, -x * 0.7]
                         })
                         .collect();
-                    let mut editor = ir_editor(rate);
+                    let editor = ir_editor(rate);
+                    let mut worker = ir_worker(&editor);
                     *editor.params.source.lock().unwrap() = ("probe".into(), rate, ir.clone());
                     let mut plugin = VnPlugin {
                         params: editor.params.clone(),
@@ -1186,9 +1411,9 @@ mod tests {
                         amount._internal_set_plain_value(24.0);
                     }
                     let now = std::time::Instant::now();
-                    editor.poll_ir_damping(now);
-                    editor.poll_ir_damping(now + AUTO_REBUILD_DELAY);
-                    editor.finish_ir_damping().unwrap();
+                    worker.poll_ir_damping(now);
+                    worker.poll_ir_damping(now + AUTO_REBUILD_DELAY);
+                    worker.finish_ir_damping().unwrap();
                     let damped = capture(&mut plugin);
                     assert!(!plugin.pending.lock().unwrap().ready);
                     let energy = |frames: &[[f32; 2]]| {
@@ -1210,9 +1435,9 @@ mod tests {
                             .ir_enable
                             ._internal_set_plain_value(false);
                     }
-                    editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
-                    editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
-                    editor.finish_ir_damping().unwrap();
+                    worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
+                    worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
+                    worker.finish_ir_damping().unwrap();
                     assert_eq!(capture(&mut plugin), dry_ir);
                 }
             }
@@ -1222,7 +1447,8 @@ mod tests {
     #[test]
     fn disabled_ir_knob_edits_do_not_rebuild_or_invalidate_restore() {
         use nice_plug::params::InternalParamMut;
-        let mut editor = ir_editor(8000);
+        let editor = ir_editor(8000);
+        let mut worker = ir_worker(&editor);
         *editor.params.source.lock().unwrap() = ("probe".into(), 8000, vec![[0.1; 2]; 80]);
         let now = std::time::Instant::now();
         // The default/legacy None state already represents an undamped IR.
@@ -1237,10 +1463,10 @@ mod tests {
             p.ir_low_hz._internal_set_plain_value(200.0 + value);
             p.ir_q._internal_set_plain_value(1.0 + value / 100.0);
         }
-        editor.poll_ir_damping(now);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY);
-        assert!(editor.ir_job.is_none());
-        assert!(editor.ir_observed.is_none());
+        worker.poll_ir_damping(now);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY);
+        assert!(worker.ir_job.is_none());
+        assert!(worker.ir_observed.is_none());
 
         unsafe {
             editor
@@ -1249,9 +1475,9 @@ mod tests {
                 .ir_enable
                 ._internal_set_plain_value(true);
         }
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
-        editor.finish_ir_damping().unwrap();
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
+        worker.finish_ir_damping().unwrap();
         unsafe {
             editor
                 .params
@@ -1259,7 +1485,7 @@ mod tests {
                 .ir_enable
                 ._internal_set_plain_value(false);
         }
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 4);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 4);
         // Knob edits while OFF must not postpone the one necessary restore.
         unsafe {
             editor
@@ -1268,12 +1494,12 @@ mod tests {
                 .ir_high
                 ._internal_set_plain_value(24.0);
         }
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 5);
-        assert!(editor.ir_job.is_some());
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 5);
+        assert!(worker.ir_job.is_some());
         unsafe {
             editor.params.damping.ir_mid._internal_set_plain_value(36.0);
         }
-        editor.finish_ir_damping().unwrap();
+        worker.finish_ir_damping().unwrap();
         let mut pending = editor.pending.lock().unwrap();
         assert_eq!(
             pending.engine.as_mut().unwrap().process([1.0; 2]).1,
@@ -1281,9 +1507,9 @@ mod tests {
         );
         pending.ready = false;
         drop(pending);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 6);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 7);
-        assert!(editor.ir_job.is_none());
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 6);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 7);
+        assert!(worker.ir_job.is_none());
         assert!(!editor.pending.lock().unwrap().ready);
         // Re-enabling uses the latest knob positions, not the previously applied ones.
         unsafe {
@@ -1293,9 +1519,9 @@ mod tests {
                 .ir_enable
                 ._internal_set_plain_value(true);
         }
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 8);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 9);
-        editor.finish_ir_damping().unwrap();
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 8);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 9);
+        worker.finish_ir_damping().unwrap();
         assert_eq!(
             *editor.params.ir_damping_applied.lock().unwrap(),
             Some(editor.params.damping.ir().pack())
@@ -1305,7 +1531,8 @@ mod tests {
     #[test]
     fn ir_damping_auto_applies_on_off_and_rejects_stale_settings_source_and_rate() {
         use nice_plug::params::InternalParamMut;
-        let mut editor = ir_editor(8000);
+        let editor = ir_editor(8000);
+        let mut worker = ir_worker(&editor);
         *editor.params.source.lock().unwrap() = ("test".into(), 8000, vec![[0.1; 2]; 800]);
         let original = editor.params.source.lock().unwrap().clone();
         let now = std::time::Instant::now();
@@ -1321,20 +1548,20 @@ mod tests {
                 .ir_high
                 ._internal_set_plain_value(12.0);
         }
-        editor.poll_ir_damping(now);
-        assert!(editor.ir_job.is_none());
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY);
-        assert!(editor.ir_job.is_some());
-        assert!(editor.apply_ir_damping().is_err());
+        worker.poll_ir_damping(now);
+        assert!(worker.ir_job.is_none());
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY);
+        assert!(worker.ir_job.is_some());
+        assert!(worker.apply_ir_damping().is_err());
         // Coalesce another edit while preparing; never publish the old result.
         unsafe {
             editor.params.damping.ir_high._internal_set_plain_value(6.0);
         }
-        assert!(editor.finish_ir_damping().is_err());
+        assert!(worker.finish_ir_damping().is_err());
         assert!(editor.params.ir_damping_applied.lock().unwrap().is_none());
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
-        editor.finish_ir_damping().unwrap();
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 2);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 3);
+        worker.finish_ir_damping().unwrap();
         assert_eq!(
             *editor.params.ir_damping_applied.lock().unwrap(),
             Some(editor.params.damping.ir().pack())
@@ -1347,9 +1574,9 @@ mod tests {
                 .ir_enable
                 ._internal_set_plain_value(false);
         }
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 4);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 5);
-        editor.finish_ir_damping().unwrap();
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 4);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 5);
+        worker.finish_ir_damping().unwrap();
         assert_eq!(
             editor
                 .pending
@@ -1362,17 +1589,25 @@ mod tests {
             ([1.0; 2], [0.1; 2])
         );
         for change in 0..2 {
-            editor.apply_ir_damping().unwrap();
+            worker.apply_ir_damping().unwrap();
             match change {
                 0 => editor.params.source.lock().unwrap().2[0][0] = 0.2,
                 _ => editor.rate.store(16000, Ordering::Release),
             }
-            assert!(editor.finish_ir_damping().is_err());
+            assert!(worker.finish_ir_damping().is_err());
         }
         *editor.params.source.lock().unwrap() = (String::new(), 16000, Vec::new());
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 6);
-        editor.poll_ir_damping(now + AUTO_REBUILD_DELAY * 7);
-        assert!(editor.ir_job.is_none());
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 6);
+        worker.poll_ir_damping(now + AUTO_REBUILD_DELAY * 7);
+        assert!(worker.ir_job.is_none());
+    }
+
+    fn ir_worker(editor: &VnEditor) -> IrDampingWorker {
+        IrDampingWorker::new(
+            editor.params.clone(),
+            editor.pending.clone(),
+            editor.rate.clone(),
+        )
     }
 
     fn ir_editor(rate: u32) -> VnEditor {
@@ -1383,10 +1618,11 @@ mod tests {
             context: None,
             status: String::new(),
             limiter_meter: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-            ir_job: None,
-            ir_observed: None,
+            ir_status: Arc::default(),
             file_browser: None,
             wav_folder: file_browser::WavFolder::default(),
+            wav_preferences_path: None,
+            default_wav_folder: Default::default(),
         }
     }
 
@@ -1414,7 +1650,14 @@ mod tests {
     #[test]
     fn loading_valid_wav_then_invalid_wav_retains_embedded_ir_and_pending_engine() {
         let mut editor = ir_editor(48000);
-        let path = std::env::temp_dir().join(format!("algo-vn-load-{}.wav", std::process::id()));
+        let mut worker = ir_worker(&editor);
+        let root = std::env::temp_dir().join(format!("algo-vn-load-{}", std::process::id()));
+        let folder = root.join("IR ライブラリ");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = root.join("config/last-wav-folder.txt");
+        wav_preferences::remember(&settings, &root).unwrap();
+        editor.wav_preferences_path = Some(settings.clone());
+        let path = folder.join("good.wav");
         // Two stereo PCM16 frames at 48 kHz.
         let mut bytes = Vec::from(&b"RIFF"[..]);
         bytes.extend(44_u32.to_le_bytes());
@@ -1442,14 +1685,28 @@ mod tests {
         let stored = editor.params.source.lock().unwrap().clone();
         assert_eq!(stored.2, vec![[0.25, -0.5], [0.125, -0.25]]);
         assert!(editor.pending.lock().unwrap().ready);
-        std::fs::write(&path, b"invalid wav").unwrap();
-        editor.load_selected_wav(&path);
+
+        // A separate instance reads the preference from disk without selecting/loading a WAV.
+        let mut other_project = ir_editor(48000);
+        other_project.wav_preferences_path = Some(settings.clone());
+        other_project.restore_default_wav_folder();
+        assert_eq!(
+            other_project.wav_browser_location(),
+            (folder.clone(), Default::default())
+        );
+        assert!(other_project.params.source.lock().unwrap().2.is_empty());
+        assert!(!other_project.pending.lock().unwrap().ready);
+
+        let bad = root.join("bad.wav");
+        std::fs::write(&bad, b"invalid wav").unwrap();
+        editor.load_selected_wav(&bad);
         assert!(
             editor
                 .status
                 .starts_with("Load failed (previous IR retained):")
         );
         assert_eq!(*editor.params.wav_location.lock().unwrap(), location);
+        assert_eq!(wav_preferences::restore(&settings), Some(folder));
         assert_eq!(*editor.params.source.lock().unwrap(), stored);
         let pending = editor.pending.lock().unwrap();
         assert!(pending.ready);
@@ -1468,8 +1725,8 @@ mod tests {
                 .ir_high
                 ._internal_set_plain_value(12.0);
         }
-        editor.apply_ir_damping().unwrap();
-        editor.finish_ir_damping().unwrap();
+        worker.apply_ir_damping().unwrap();
+        worker.finish_ir_damping().unwrap();
         assert_eq!(*editor.params.source.lock().unwrap(), stored);
         let restored = VnParams::default();
         restored.deserialize_fields(&editor.params.serialize_fields());
@@ -1486,8 +1743,8 @@ mod tests {
             .as_mut()
             .unwrap()
             .process([1.0; 2]);
-        editor.apply_ir_damping().unwrap();
-        editor.finish_ir_damping().unwrap();
+        worker.apply_ir_damping().unwrap();
+        worker.finish_ir_damping().unwrap();
         assert_eq!(
             editor
                 .pending
@@ -1506,8 +1763,8 @@ mod tests {
                 .ir_enable
                 ._internal_set_plain_value(false);
         }
-        editor.apply_ir_damping().unwrap();
-        editor.finish_ir_damping().unwrap();
+        worker.apply_ir_damping().unwrap();
+        worker.finish_ir_damping().unwrap();
         assert_eq!(
             editor
                 .pending
@@ -1536,10 +1793,13 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(editor.load(&path).is_err());
         assert_eq!(*editor.params.source.lock().unwrap(), stored);
-        let restored = VnParams::default();
-        restored.deserialize_fields(&editor.params.serialize_fields());
-        assert_eq!(*restored.source.lock().unwrap(), stored);
-        assert_eq!(*restored.wav_location.lock().unwrap(), location);
+        let project_state = editor.params.serialize_fields();
+        wav_preferences::remember(&settings, &root).unwrap();
+        other_project.restore_default_wav_folder();
+        other_project.params.deserialize_fields(&project_state);
+        assert_eq!(*other_project.params.source.lock().unwrap(), stored);
+        assert_eq!(other_project.wav_browser_location(), location);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn embedded_ir_round_trips_without_external_file() {

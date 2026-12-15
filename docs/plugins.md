@@ -2,6 +2,9 @@
 
 [Documentation index](README.md) · [Installation](installation.md)
 
+See [Algo Reverb signal flow](signal-flow.md) for routing diagrams, including
+the ducking Sidechain input and separate Wet Out.
+
 ## Algo Reverb: live DiffFDN replacement
 
 **DiffFDN** replaces Classic. Algo Reverb is now DiffFDN-only; IR / Hybrid
@@ -139,12 +142,13 @@ automated tests do not establish perceptual click-free transitions for every IR.
 ### Import IR seed (experimental, Rust-only)
 
 Activate the plugin, click **Browse…**, choose a mono/stereo WAV in the same
-in-editor browser used by Algo VN, then
-enable **Use IR seed** after the status reports completion. Disable it to return
+in-editor browser used by Algo VN. A successful import automatically turns on
+**Use IR seed**. Disable it to return
 to the embedded room (Salon for new instances). The folder WAV dropdown,
 **◀ / ▶** (no wrapping) and **Refresh** support auditioning adjacent files.
-The last successfully imported path/folder is remembered; failed imports keep
-the previous seed and selection. Restoring sound never requires that WAV.
+The browser remembers the last attempted WAV and its folder. A failed import
+keeps the previous seed sounding but leaves the selection on the failed WAV,
+so **◀ / ▶** can move past it. Restoring sound never requires the source WAV.
 Room and Matrix selectors are hidden; their saved parameter IDs and DSP remain
 for existing sessions. New instances use **Householder -> Hadamard**.
 Delay Modulation defaults to **Static** (off): select **Random / Linear** or
@@ -262,8 +266,10 @@ The compact editor reuses Algo Reverb's ring dials and JetBrains Mono font:
   WAVs (case-insensitive extension, no subfolder recursion); choosing one loads
   it automatically. **Refresh** rescans after adding/removing files. Reopening
   the editor or restoring the project restores the folder; a missing folder
-  reports an error but never replaces the embedded IR. This is per-instance state,
-  not a machine-wide default shared by newly inserted plugin instances.
+  reports an error but never replaces the embedded IR. Instances with no saved
+  folder start in the last folder from which Algo VN successfully loaded a WAV,
+  even across projects and DAW restarts. This per-user default does not load a
+  WAV automatically or override a saved project's folder.
   Development-only **Comparison WAVs** shortcuts have been removed; no comparison
   folder, `reference.wav` companion file, or offline generation is required.
   Bring your own IR; no factory IRs are bundled.
@@ -282,8 +288,10 @@ The compact editor reuses Algo Reverb's ring dials and JetBrains Mono font:
 Shift-drag gives fine adjustment. Double-click or Ctrl/Cmd-click resets the
 selected ring. Both filter stages default OFF. IR damping increases cut with
 IR age (up to 120 dB), using cut-only shelves and a mid peaking filter; it is not
-feedback-loop damping. Its background worker applies changes after 300 ms while
-the editor is open and discards stale source/rate/settings results. **Stop
+feedback-loop damping. Its background worker starts preparing changes after
+300 ms of stable settings, even when the editor is unfocused or closed, and
+discards stale source/rate/settings results. This is not sample-accurate;
+offline rendering uses the last applied IR. **Stop
 transport before loading or changing IR damping**: applying clears convolution
 history and can click. Wet Tone changes are live and leave Dry / Bypass alone.
 

@@ -8,6 +8,8 @@
   archive contents and unsigned macOS builds.
 - [Plugin guide](plugins.md): controls, IR loading, latency, protection and
   session compatibility.
+- [Algo Reverb signal flow](signal-flow.md): Mermaid diagrams of the reverb,
+  ducking Sidechain input, Dry/Wet routing and separate Wet Out.
 - [Third-party notices](../THIRD_PARTY_NOTICES.md): embedded coefficient provenance
   and applicable upstream license texts.
 

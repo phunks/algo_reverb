@@ -89,8 +89,8 @@ CPU timings are not guaranteed to decrease (including denormal/tail effects).
 The reproducible comparison uses the current fitter for **all** scales, including
 the unity-scale control, rather than mixing historical profile revisions:
 
-- `/Users/pnk/RustroverProjects/algo_reverb/target/room-fdn-tightness/salon-controlled/`
-- `/Users/pnk/RustroverProjects/algo_reverb/target/room-fdn-tightness/damped-controlled/`
+- `algo_reverb/target/room-fdn-tightness/salon-controlled/`
+- `algo_reverb/target/room-fdn-tightness/damped-controlled/`
 
 In each directory, `room_0` / `room_1` / `room_2` are 8 lines at scales
 1 / .5 / .25; `room_3` / `room_4` / `room_5` are the corresponding 16-line
